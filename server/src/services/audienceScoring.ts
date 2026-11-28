@@ -16,13 +16,14 @@ import { analyzeTechnicality, STATUS_BAND } from './technicality.js';
 import {
     fetchSentenceScores,
     getMlStatus,
-    mlServiceUrl,
+    mlPost,
     modelScoringEnabled,
     noteMlReachable,
     type MlDegradation,
     type SentenceScores,
 } from './mlHealth.js';
 import type { AudienceLevel, TechnicalityResult } from '../types.js';
+import { scoringDuration } from '../lib/metrics.js';
 
 /**
  * Analysis provenance, returned alongside every technicality result.
@@ -71,10 +72,8 @@ async function fetchMetrics(
     domain: string
 ): Promise<{ technicality_score: number } | null> {
     try {
-        const response = await fetch(`${mlServiceUrl()}/analyze/metrics`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ text, audience_level: audienceLevel, domain }),
+        const response = await mlPost('/analyze/metrics', {
+            text, audience_level: audienceLevel, domain,
         });
 
         if (!response.ok) {
@@ -100,6 +99,13 @@ async function fetchMetrics(
  * score's confidence rather than silently deflating the number.
  */
 export async function scoreForAudience(input: ScoreInput): Promise<ScoreOutput> {
+    const end = scoringDuration.startTimer();
+    const out = await scoreForAudienceInner(input);
+    end({ mode: out.mode });
+    return out;
+}
+
+async function scoreForAudienceInner(input: ScoreInput): Promise<ScoreOutput> {
     const { transcriptText, audienceLevel, domain, words, requiredTimeSec } = input;
 
     const result = analyzeTechnicality({

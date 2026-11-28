@@ -4,6 +4,38 @@ import type { TranscriptionResult, AnalysisMetrics } from '../types.js';
 import { analyzeTranscript } from '../utils/analyze.js';
 import { getAudioDuration } from '../utils/file_info.js';
 import { analyzeVolumeDecay } from '../utils/audio_analysis.js';
+import { transcriptionStageDuration, timed } from '../lib/metrics.js';
+import { logger } from '../lib/logger.js';
+
+export interface ProcessAudioOptions {
+    /**
+     * Skip AssemblyAI and return the mock transcript after a simulated delay.
+     * Only ever set for authenticated load-test requests (see
+     * middleware/rateLimit.ts) — so k6 can hammer the real upload path,
+     * ffmpeg work included, without spending AssemblyAI credit.
+     */
+    mockTranscription?: boolean;
+}
+
+const mockDelayMs = (): number => Number(process.env.LOADTEST_MOCK_TRANSCRIBE_MS) || 1500;
+
+/**
+ * Word timings spread across the whole recording, with a sentence end every
+ * 12 words. MOCK_WORDS has one sentence end, which would make volume analysis
+ * run 2 ffmpeg passes instead of the ~20 a real recording triggers — and the
+ * load test would understate the CPU an upload really costs.
+ */
+function loadtestWords(durationSec: number) {
+    const total = Math.max(24, Math.floor((durationSec || 30) * 2.5)); // ~150 wpm
+    const msPerWord = ((durationSec || 30) * 1000) / total;
+    const vocab = MOCK_TRANSCRIPT.replace(/[.,]/g, '').split(/\s+/);
+    return Array.from({ length: total }, (_, i) => ({
+        text: `${vocab[i % vocab.length]}${(i + 1) % 12 === 0 ? '.' : ''}`,
+        start: Math.round(i * msPerWord),
+        end: Math.round((i + 0.8) * msPerWord),
+        confidence: 0.99,
+    }));
+}
 
 const MOCK_TRANSCRIPT = "So, um, today I want to talk about, like, presentation skills. It is, you know, really important to be clear. Basically, if you practice enough, you will sort of get better at it naturally. I mean, it takes time, but literally anyone can do it.";
 
@@ -61,13 +93,17 @@ function createNoSpeechResult(durationSeconds: number): TranscriptionResult {
     };
 }
 
-export async function processAudio(filePath: string): Promise<TranscriptionResult> {
+export async function processAudio(
+    filePath: string,
+    options: ProcessAudioOptions = {},
+): Promise<TranscriptionResult> {
     let text = '';
     let duration = 0;
     let words: any[] = [];
+    const stage = (name: string) => ({ stage: name });
 
     // 1. Get Duration
-    duration = await getAudioDuration(filePath);
+    duration = await timed(transcriptionStageDuration, stage('duration'), () => getAudioDuration(filePath));
     const fileSize = fs.existsSync(filePath) ? fs.statSync(filePath).size : 0;
 
     if (fileSize === 0) {
@@ -75,14 +111,14 @@ export async function processAudio(filePath: string): Promise<TranscriptionResul
     }
 
     // 2. Transcribe
-    if (process.env.ASSEMBLYAI_API_KEY) {
+    if (process.env.ASSEMBLYAI_API_KEY && !options.mockTranscription) {
         try {
             const { AssemblyAI } = await import('assemblyai');
             const client = new AssemblyAI({ apiKey: process.env.ASSEMBLYAI_API_KEY });
 
-            const transcript = await client.transcripts.transcribe({
-                audio: filePath
-            });
+            const transcript = await timed(transcriptionStageDuration, stage('assemblyai'), () =>
+                client.transcripts.transcribe({ audio: filePath })
+            );
 
             if (transcript.text) {
                 text = transcript.text;
@@ -94,13 +130,15 @@ export async function processAudio(filePath: string): Promise<TranscriptionResul
             }
 
         } catch (e) {
-            console.error("AssemblyAI transcription failed:", e);
+            logger.error({ err: e }, 'AssemblyAI transcription failed');
             return createNoSpeechResult(duration);
         }
     } else {
-        await new Promise(r => setTimeout(r, 1500));
+        await timed(transcriptionStageDuration, stage('mock_transcribe'), () =>
+            new Promise(r => setTimeout(r, mockDelayMs()))
+        );
         text = MOCK_TRANSCRIPT;
-        words = MOCK_WORDS;
+        words = options.mockTranscription ? loadtestWords(duration) : MOCK_WORDS;
         if (duration === 0) duration = 15;
     }
 
@@ -112,9 +150,11 @@ export async function processAudio(filePath: string): Promise<TranscriptionResul
     let volumeStats = { sentenceEndDropoffs: 0, averageDropoffDb: 0 };
     if (fs.existsSync(filePath) && words.length > 0) {
         try {
-            volumeStats = await analyzeVolumeDecay(filePath, words);
+            volumeStats = await timed(transcriptionStageDuration, stage('volume_analysis'), () =>
+                analyzeVolumeDecay(filePath, words)
+            );
         } catch (vErr) {
-            console.error("Volume analysis failed:", vErr);
+            logger.error({ err: vErr }, 'Volume analysis failed');
         }
     }
 

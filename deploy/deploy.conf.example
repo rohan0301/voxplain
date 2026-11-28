@@ -1,0 +1,11 @@
+# /etc/voxplain/deploy.conf — sourced by deploy/deploy.sh. All optional;
+# these are the defaults.
+APP_USER=ubuntu
+APP_ROOT=/home/ubuntu
+KEEP_RELEASES=3
+SERVER_PORT=3000
+ML_PORT=8000
+WORKER_METRICS_PORT=9465
+HEALTH_TIMEOUT=240
+SOAK_SECONDS=20
+DEPLOY_BRANCH=main

@@ -1,0 +1,24 @@
+# Voxplain upload worker. Installed by deploy/bootstrap.sh, which replaces
+# @APP_USER@ and @NODE_BIN@ with what the existing voxplain-server unit uses.
+[Unit]
+Description=Voxplain upload worker (BullMQ)
+After=network-online.target redis-server.service
+Wants=redis-server.service
+
+[Service]
+Type=simple
+User=@APP_USER@
+# The symlink to the live release; deploy.sh restarts this unit after a swap.
+WorkingDirectory=@APP_ROOT@/voxplain/server
+Environment=NODE_ENV=production
+ExecStart=@NODE_BIN@ dist/worker.js
+Restart=always
+RestartSec=3
+# On SIGTERM the worker stops taking jobs and finishes the ones it has. Give
+# it time; anything still running after this is retried from Redis.
+TimeoutStopSec=120
+# Bound the damage if a recording makes ffmpeg misbehave.
+MemoryMax=600M
+
+[Install]
+WantedBy=multi-user.target

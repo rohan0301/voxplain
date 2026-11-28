@@ -1,4 +1,8 @@
+// Must be first: logger.ts and metrics.ts read process.env at import time.
+import 'dotenv/config';
+import { randomUUID } from 'crypto';
 import express, { type Request, type Response } from 'express';
+import { pinoHttp } from 'pino-http';
 import cors, { type CorsOptions } from 'cors';
 import multer from 'multer';
 import path from 'path';
@@ -10,12 +14,29 @@ import { preloadJargon } from './services/jargon.js';
 import { scoreForAudience } from './services/audienceScoring.js';
 import { compareAudiences, parseLevels } from './services/audienceCompare.js';
 import {
+    checkMlNow,
     getMlStatus,
+    mlPost,
     mlServiceUrl,
     noteMlReachable,
     startMlHealthPolling,
 } from './services/mlHealth.js';
-import { transcribeLimiter, analyzeLimiter, labelsLimiter } from './middleware/rateLimit.js';
+import {
+    transcribeLimiter,
+    analyzeLimiter,
+    labelsLimiter,
+    jobStatusLimiter,
+    useMockTranscription,
+} from './middleware/rateLimit.js';
+import {
+    checkQueueHealth,
+    enqueueUpload,
+    getUploadJobStatus,
+    uploadQueueEnabled,
+} from './services/uploadQueue.js';
+import { logger } from './lib/logger.js';
+import { RELEASE } from './lib/release.js';
+import { httpMetricsMiddleware, startMetricsServer } from './lib/metrics.js';
 import type { AudienceLevel } from './types.js';
 import { supabaseAdmin } from './lib/supabase.js';
 
@@ -75,6 +96,24 @@ const corsOptions = {
     optionsSuccessStatus: 204,
 } satisfies CorsOptions;
 
+// Structured request logs: one JSON line per request with method, route,
+// status, latency (responseTime, ms) and a request id that is echoed back as
+// X-Request-Id so a user-reported failure can be found in the logs.
+app.use(pinoHttp({
+    logger,
+    genReqId: (req, res) => {
+        const incoming = req.headers['x-request-id'];
+        const id = typeof incoming === 'string' && incoming.length <= 64 ? incoming : randomUUID();
+        res.setHeader('X-Request-Id', id);
+        return id;
+    },
+    // Health checks every few seconds are noise, not information.
+    autoLogging: { ignore: req => (req.url ?? '').startsWith('/health') },
+    customLogLevel: (_req, res, err) =>
+        err || res.statusCode >= 500 ? 'error' : res.statusCode >= 400 ? 'warn' : 'info',
+}));
+app.use(httpMetricsMiddleware);
+
 app.use(cors(corsOptions));
 app.options(/.*/, cors(corsOptions));
 app.use(express.json());
@@ -86,10 +125,39 @@ const upload = multer({
 });
 
 // Routes
+
 app.get('/health', (req, res) => {
     // The server being up says nothing about the analyzer being up, and the
     // two fail independently. Report both.
-    res.json({ status: 'ok', ml: getMlStatus() });
+    res.json({ status: 'ok', release: RELEASE, ml: getMlStatus() });
+});
+
+// Public liveness under /api so it is reachable through nginx. The deploy
+// workflow checks `release` against the commit it just shipped, which catches
+// "the new code built but the old process is still the one answering".
+app.get('/api/health', (req, res) => {
+    res.json({ status: 'ok', release: RELEASE });
+});
+
+/**
+ * Readiness: can this release actually serve a user right now?
+ *
+ * Unlike /health this checks dependencies *live* — the ML service (and, when
+ * the queue is on, Redis) — because the deploy script calls it seconds after a
+ * restart, long before the 60s ML poll has run. 503 means "do not send
+ * traffic here", which the deploy script turns into an automatic rollback.
+ */
+app.get('/health/ready', async (req, res) => {
+    const ml = await checkMlNow();
+    const mlReady = ml.reachable && (!ml.modelEnabled || ml.modelLoaded);
+    const queue = uploadQueueEnabled() ? await checkQueueHealth() : null;
+    const ready = mlReady && (queue === null || queue.ok);
+    res.status(ready ? 200 : 503).json({
+        status: ready ? 'ready' : 'not_ready',
+        release: RELEASE,
+        ml,
+        queue: queue ?? 'disabled',
+    });
 });
 
 interface MulterRequest extends Request {
@@ -118,21 +186,40 @@ const transcribeHandler = async (req: Request, res: Response): Promise<void> => 
             fs.renameSync(filePath, newPath);
             filePath = newPath;
         } catch (err) {
-            console.error('Failed to rename upload:', err);
+            req.log.error({ err }, 'Failed to rename upload');
+        }
+    }
+
+    const mockTranscription = useMockTranscription(req);
+
+    // Queue path: answer 202 immediately; the worker owns the file from here.
+    if (uploadQueueEnabled()) {
+        try {
+            const jobId = await enqueueUpload({
+                filePath,
+                originalName: multerReq.file.originalname,
+                mockTranscription,
+            });
+            req.log.info({ jobId, bytes: multerReq.file.size }, 'upload enqueued');
+            res.status(202).json({ jobId, status: 'queued', statusUrl: `/api/jobs/${jobId}` });
+            return;
+        } catch (err) {
+            // Redis being down should cost latency, not availability: fall
+            // through and process inline like the pre-queue server did.
+            req.log.warn({ err }, 'enqueue failed; processing upload inline');
         }
     }
 
     try {
-        console.log(`[DEBUG] Processing file: ${multerReq.file.originalname} (${multerReq.file.mimetype})`);
-        console.log(`[DEBUG] Current file path: ${filePath}`);
+        req.log.debug({ file: multerReq.file.originalname, mime: multerReq.file.mimetype }, 'processing upload inline');
 
         // Process: Transcribe + Analyze
-        const result = await processAudio(filePath);
+        const result = await processAudio(filePath, { mockTranscription });
 
         res.json(result);
 
     } catch (error) {
-        console.error('Error processing audio:', error);
+        req.log.error({ err: error }, 'Error processing audio');
         res.status(500).json({ error: 'Failed to process audio' });
     } finally {
         // Cleanup: Delete uploaded file
@@ -141,7 +228,7 @@ const transcribeHandler = async (req: Request, res: Response): Promise<void> => 
                 fs.unlinkSync(filePath);
             }
         } catch (cleanupError) {
-            console.error('Failed to delete temp file:', cleanupError);
+            req.log.error({ err: cleanupError }, 'Failed to delete temp file');
         }
     }
 };
@@ -193,6 +280,26 @@ app.post("/api/labels", labelsLimiter, async (req, res) => {
     }
 });
 app.post('/api/transcribe', transcribeLimiter, upload.single('audio'), transcribeHandler);
+
+// Poll for a queued upload's result. 404 covers both "never existed" and
+// "expired" (completed results are kept for an hour).
+app.get('/api/jobs/:id', jobStatusLimiter, async (req, res) => {
+    if (!uploadQueueEnabled()) {
+        res.status(404).json({ error: 'Job not found' });
+        return;
+    }
+    try {
+        const job = await getUploadJobStatus(String(req.params.id));
+        if (!job) {
+            res.status(404).json({ error: 'Job not found' });
+            return;
+        }
+        res.json(job);
+    } catch (err) {
+        req.log.error({ err }, 'job status lookup failed');
+        res.status(503).json({ error: 'Job status temporarily unavailable' });
+    }
+});
 
 // Cloud recording routes (/api/recordings) lived here. Voxplain has no
 // accounts now, so recordings are stored in the browser via IndexedDB.
@@ -309,14 +416,10 @@ app.post('/api/analyze/metrics', analyzeLimiter, async (req, res) => {
             return;
         }
 
-        const response = await fetch(`${mlServiceUrl()}/analyze/metrics`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                text,
-                audience_level: audienceLevel,
-                domain
-            })
+        const response = await mlPost('/analyze/metrics', {
+            text,
+            audience_level: audienceLevel,
+            domain,
         });
 
         if (!response.ok) {
@@ -357,11 +460,7 @@ app.post('/api/analyze/audience', analyzeLimiter, async (req, res) => {
     }
 
     try {
-        const response = await fetch(`${mlServiceUrl()}/analyze/audience`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ description }),
-        });
+        const response = await mlPost('/analyze/audience', { description });
 
         if (!response.ok) {
             noteMlReachable(false);
@@ -393,12 +492,17 @@ if (!fs.existsSync(uploadDir)) {
 preloadJargon();
 startMlHealthPolling();
 
+const metricsPort = Number(process.env.METRICS_PORT) || 9464;
+startMetricsServer(metricsPort);
+
 app.listen(port, () => {
-    console.log(`Server running on http://localhost:${port}`);
-    console.log(`ML service expected at ${mlServiceUrl()} (polling /health every 60s)`);
-    if (process.env.ASSEMBLYAI_API_KEY) {
-        console.log(`ASSEMBLYAI_API_KEY loaded (${process.env.ASSEMBLYAI_API_KEY.length} chars). Real transcription enabled.`);
-    } else {
-        console.log("ASSEMBLYAI_API_KEY not found or empty. Mock mode enabled.");
-    }
+    logger.info({
+        port,
+        metricsPort,
+        release: RELEASE,
+        mlServiceUrl: mlServiceUrl(),
+        uploadQueue: uploadQueueEnabled() ? 'on' : 'off',
+        transcription: process.env.ASSEMBLYAI_API_KEY ? 'assemblyai' : 'mock',
+        loadtestToken: Boolean(process.env.LOADTEST_TOKEN),
+    }, 'server started');
 });

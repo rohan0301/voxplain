@@ -1,0 +1,58 @@
+# Prometheus + Grafana (+ node_exporter for box CPU/memory) for Voxplain.
+#
+# Runs on the EC2 box next to the app. Everything binds to 127.0.0.1 and uses
+# host networking so Prometheus can scrape the loopback-only metrics ports;
+# nothing here is reachable from the internet. Reach Grafana with an SSM port
+# forward — no security-group change needed (see monitoring/README.md).
+#
+#   docker compose -f monitoring/docker-compose.yml up -d
+#
+# Memory: the box is a t3.small (2 GB) that also holds DistilBERT, so each
+# container is capped. Total ceiling ≈ 450 MB.
+services:
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    network_mode: host
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d
+      - --storage.tsdb.retention.size=1GB
+      - --web.listen-address=127.0.0.1:9090
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    mem_limit: 256m
+
+  grafana:
+    image: grafana/grafana-oss:12.1.0
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      # 3000 is the Voxplain API.
+      GF_SERVER_HTTP_ADDR: 127.0.0.1
+      GF_SERVER_HTTP_PORT: "3001"
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    mem_limit: 160m
+
+  node-exporter:
+    image: prom/node-exporter:v1.9.1
+    network_mode: host
+    pid: host
+    restart: unless-stopped
+    command:
+      - --web.listen-address=127.0.0.1:9100
+      - --path.rootfs=/host
+    volumes:
+      - /:/host:ro,rslave
+    mem_limit: 48m
+
+volumes:
+  prometheus-data:
+  grafana-data:

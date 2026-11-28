@@ -85,7 +85,9 @@ class HealthResponse(BaseModel):
 
 
 # ── Technicality Metrics Models ─────────────────────────────────
-
+    # Git SHA of the deployed release, so the deploy check can confirm the
+    # process answering is the one it just started.
+    release: str | None = None
 
 class MetricsRequest(BaseModel):
     """Request for technicality metrics analysis."""

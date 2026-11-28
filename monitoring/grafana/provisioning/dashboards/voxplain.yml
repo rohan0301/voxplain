@@ -1,0 +1,7 @@
+apiVersion: 1
+providers:
+  - name: voxplain
+    folder: Voxplain
+    type: file
+    options:
+      path: /var/lib/grafana/dashboards

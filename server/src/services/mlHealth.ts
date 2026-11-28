@@ -30,11 +30,49 @@ export interface MlStatus {
     degraded: MlDegradation[];
 }
 
+import { mlCallDuration } from '../lib/metrics.js';
+
 const POLL_INTERVAL_MS = 60_000;
 const POLL_TIMEOUT_MS = 5_000;
+// A hung ML service used to hang the user's request with it, with no upper
+// bound. Every request-path call now gives up after this long and degrades.
+const ML_REQUEST_TIMEOUT_MS = Number(process.env.ML_TIMEOUT_MS) || 15_000;
 
 export const mlServiceUrl = (): string =>
     process.env.ML_SERVICE_URL || 'http://localhost:8000';
+
+/**
+ * POST JSON to the ML service, timed into voxplain_ml_call_duration_seconds.
+ *
+ * Every request-path call to the ML service goes through here, so the
+ * dashboard can show how much of a scoring request's latency is spent
+ * waiting on Python versus in Node.
+ */
+export async function mlPost(endpoint: string, body: unknown): Promise<Response> {
+    const end = mlCallDuration.startTimer({ endpoint });
+    try {
+        const response = await fetch(`${mlServiceUrl()}${endpoint}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+            signal: AbortSignal.timeout(ML_REQUEST_TIMEOUT_MS),
+        });
+        end({ outcome: String(response.status) });
+        return response;
+    } catch (err) {
+        end({ outcome: (err as Error)?.name === 'TimeoutError' ? 'timeout' : 'error' });
+        throw err;
+    }
+}
+
+/**
+ * Live check, not the cached poll: used by /health/ready, which the deploy
+ * script calls seconds after a restart — long before the next 60s poll.
+ */
+export async function checkMlNow(): Promise<MlStatus> {
+    await pollOnce();
+    return status;
+}
 
 let status: MlStatus = {
     reachable: false,
@@ -155,10 +193,8 @@ export async function fetchSentenceScores(
     domain: string,
 ): Promise<SentenceScores | null> {
     try {
-        const response = await fetch(`${mlServiceUrl()}/analyze/sentences`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ text, audience_level: audienceLevel, domain }),
+        const response = await mlPost('/analyze/sentences', {
+            text, audience_level: audienceLevel, domain,
         });
 
         // 503 is the documented "model not loaded" answer, not an outage: the
