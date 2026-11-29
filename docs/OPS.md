@@ -39,9 +39,11 @@ The new workflow expects the release layout, so set it up on the box before merg
 
 ```bash
 # 1. push this work to a branch (not main), then on the box:
-cd /home/ubuntu/voxplain && sudo git fetch origin ops/rollback-monitoring-queue && sudo git checkout FETCH_HEAD
-# 2. migrate (idempotent guard: refuses to run twice)
-sudo bash deploy/bootstrap.sh
+cd /home/ubuntu/voxplain
+sudo git fetch origin ops/rollback-monitoring-queue
+sudo bash -c 'git show FETCH_HEAD:deploy/bootstrap.sh > /tmp/voxplain-bootstrap.sh'
+# 2. migrate: builds from the fetched commit without touching the live checkout
+sudo bash /tmp/voxplain-bootstrap.sh FETCH_HEAD
 # 3. merge the branch to main; that push is the first deploy through the new pipeline
 ```
 

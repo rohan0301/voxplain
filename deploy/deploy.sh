@@ -43,6 +43,11 @@ SERVICES_WORKER=${SERVICES_WORKER:-voxplain-worker}
 HEALTH_TIMEOUT=${HEALTH_TIMEOUT:-240}   # model load is slow on a t3.small
 SOAK_SECONDS=${SOAK_SECONDS:-20}        # stay healthy this long after first passing, to catch crash loops
 DEPLOY_BRANCH=${DEPLOY_BRANCH:-main}
+PYTHON_BIN=${PYTHON_BIN:-python3}
+# Refuse to start a build below this much free disk (MB). A build that fills
+# the disk halfway through can take the *running* release down with it (logs,
+# uploads, Redis all need space), which is worse than not deploying.
+MIN_FREE_MB=${MIN_FREE_MB:-500}
 DEPLOY_CONF=${DEPLOY_CONF:-/etc/voxplain/deploy.conf}
 
 # shellcheck disable=SC1090
@@ -127,6 +132,10 @@ build_release() {  # build_release <sha>  → prints nothing; release lands in $
 
     mkdir -p "$RELEASES_DIR" "$LOG_DIR"
     chmod 755 "$RELEASES_DIR"
+    local free_mb; free_mb=$(df -Pm "$RELEASES_DIR" | awk 'NR==2 {print $4}')
+    if (( free_mb < MIN_FREE_MB )); then
+        fail "only ${free_mb} MB free on disk (need ${MIN_FREE_MB}); not building. Free space or grow the volume."
+    fi
     rm -rf "$tmp" "$rel"
     mkdir -p "$tmp"
     : > "$buildlog"
@@ -156,11 +165,13 @@ build_release() {  # build_release <sha>  → prints nothing; release lands in $
     rm -rf "$tmp/client/node_modules"
 
     # Server: reuse the live release's node_modules when the lockfile is
-    # byte-identical, which skips a ~1 min install on most deploys.
+    # byte-identical, which skips a ~1 min install on most deploys. Hard links
+    # (cp -al): nothing writes into node_modules after install, and a full
+    # copy per release would cost ~190 MB of a small disk each time.
     local cur; cur=$(current_release)
     if [[ -n $cur && -d $RELEASES_DIR/$cur/server/node_modules ]] \
         && cmp -s "$RELEASES_DIR/$cur/server/package-lock.json" "$tmp/server/package-lock.json"; then
-        step "server: reuse node_modules from $cur" cp -a "$RELEASES_DIR/$cur/server/node_modules" "$tmp/server/"
+        step "server: reuse node_modules from $cur" cp -al "$RELEASES_DIR/$cur/server/node_modules" "$tmp/server/"
     else
         step "server: npm ci"  bash -c "cd '$tmp/server' && npm ci --no-audit --no-fund"
     fi
@@ -174,11 +185,20 @@ build_release() {  # build_release <sha>  → prints nothing; release lands in $
     reqhash=$(sha256sum "$tmp/ml/requirements.txt" | cut -c1-12)
     venv=$SHARED_DIR/venvs/$reqhash
     if [[ ! -f $venv/.complete ]]; then
+        # A fresh venv means a full torch install (~1.3 GB on disk).
+        local venv_free; venv_free=$(df -Pm "$SHARED_DIR" | awk 'NR==2 {print $4}')
+        if (( venv_free < 1500 )); then
+            rm -rf "$tmp"
+            fail "requirements.txt changed, so a new ML venv (~1.3 GB) is needed, but only ${venv_free} MB is free. Grow the volume or free space."
+        fi
         rm -rf "$venv"
         mkdir -p "$SHARED_DIR/venvs"
-        step "ml: create venv $reqhash"  python3 -m venv "$venv"
-        step "ml: pip install"           "$venv/bin/pip" install --quiet --upgrade pip
-        step "ml: pip install -r"        "$venv/bin/pip" install --quiet -r "$tmp/ml/requirements.txt"
+        # `python -m pip`, not bin/pip: pip's script shebang hard-codes the
+        # path the venv was created at, python -m pip works from anywhere.
+        # --no-cache-dir: the wheel cache would otherwise keep a second copy
+        # of torch (~700 MB) on a small disk.
+        step "ml: create venv $reqhash"  "$PYTHON_BIN" -m venv "$venv"
+        step "ml: pip install -r"        "$venv/bin/python" -m pip install --quiet --no-cache-dir -r "$tmp/ml/requirements.txt"
         touch "$venv/.complete"
     else
         log "  · ml: reusing venv $reqhash"
