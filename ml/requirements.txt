@@ -13,7 +13,12 @@
 
 fastapi>=0.115.0
 uvicorn[standard]>=0.32.0
+# The production systemd unit runs `gunicorn -k uvicorn.workers.UvicornWorker`.
+# It was installed by hand on the box; a venv built from this file needs it too.
+gunicorn>=23.0.0
 pydantic>=2.0.0
 numpy
 torch>=2.0.0
 transformers>=4.40.0
+# Metrics (served on 127.0.0.1:ML_METRICS_PORT, see app/observability.py)
+prometheus-client>=0.20.0

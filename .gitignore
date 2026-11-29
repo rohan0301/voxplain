@@ -37,3 +37,7 @@ DEPLOYMENT_PLAN.md
 client/README.md
 ml/METRICS_README.md
 server/src/legacy/README.md
+
+# k6 summaries (loadtest/results/*.json) are local measurements, not source.
+loadtest/results/*.json
+dump.rdb

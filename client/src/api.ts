@@ -304,7 +304,63 @@ export async function transcribeAudio(file: File): Promise<TranscriptionResult> 
         throw new Error(body?.error || `Transcription failed (${response.status}).`);
     }
 
+    // 202 = the server queued the upload (UPLOAD_QUEUE=on). Poll for the
+    // result. 200 = the server processed it inline (queue off, or Redis down
+    // and the server fell back) and the body is already the result.
+    if (response.status === 202) {
+        const { jobId } = await response.json() as { jobId: string };
+        return pollTranscriptionJob(jobId);
+    }
+
     return response.json();
+}
+
+type JobStatusResponse =
+    | { status: 'queued'; waiting: number }
+    | { status: 'processing' }
+    | { status: 'completed'; result: TranscriptionResult }
+    | { status: 'failed'; error: string };
+
+const JOB_POLL_INTERVAL_MS = 1500;
+// AssemblyAI on a long recording can take a few minutes; give up well past that.
+const JOB_POLL_TIMEOUT_MS = 10 * 60 * 1000;
+
+async function pollTranscriptionJob(jobId: string): Promise<TranscriptionResult> {
+    const deadline = Date.now() + JOB_POLL_TIMEOUT_MS;
+    let consecutiveErrors = 0;
+
+    while (Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, JOB_POLL_INTERVAL_MS));
+
+        let response: Response;
+        try {
+            response = await fetch(apiUrl(`/jobs/${encodeURIComponent(jobId)}`));
+        } catch (err) {
+            // A blip in connectivity mid-poll should not lose a job that is
+            // still running on the server.
+            if (++consecutiveErrors >= 5) throw err;
+            continue;
+        }
+
+        if (response.status === 404) {
+            throw new Error('This transcription expired or could not be found. Please upload it again.');
+        }
+        if (!response.ok) {
+            if (++consecutiveErrors >= 5) {
+                throw new Error(`Could not check transcription status (${response.status}).`);
+            }
+            continue;
+        }
+        consecutiveErrors = 0;
+
+        const job = await response.json() as JobStatusResponse;
+        if (job.status === 'completed') return job.result;
+        if (job.status === 'failed') {
+            throw new Error('The transcription service failed. Please try again.');
+        }
+    }
+
+    throw new Error('Transcription is taking longer than expected. Please try again later.');
 }
 
 export interface SaveRecordingPayload {

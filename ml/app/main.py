@@ -20,6 +20,14 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from .inference import model_service, LOAD_BERT_MODEL
+from .observability import (
+    INFERENCE_BATCH_SIZE,
+    RELEASE,
+    RequestMetricsMiddleware,
+    log_event,
+    start_metrics_server,
+    timed_inference,
+)
 from .metrics import analyze_technicality
 from .audience_profile import infer_profile
 from .models import (
@@ -45,7 +53,15 @@ import re
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Load the ML model into memory at startup; free it on shutdown."""
-    model_service.load()
+    start_metrics_server()
+    with timed_inference("model_load"):
+        model_service.load()
+    log_event(
+        "ml service started",
+        model_enabled=LOAD_BERT_MODEL,
+        model_loaded=model_service.is_loaded,
+        model_version=model_service.version,
+    )
     yield
     model_service.unload()
 
@@ -77,6 +93,8 @@ local_dev_origins = [
     "http://127.0.0.1:3000",
 ]
 
+app.add_middleware(RequestMetricsMiddleware)
+
 # CORS — allow requests from local dev plus configured deployment origins
 app.add_middleware(
     CORSMiddleware,
@@ -97,6 +115,7 @@ def health():
         status="ok",
         model_loaded=model_service.is_loaded if LOAD_BERT_MODEL else False,
         model_enabled=LOAD_BERT_MODEL,
+        release=RELEASE,
     )
 
 
@@ -156,11 +175,12 @@ def analyze_metrics(req: MetricsRequest):
 
     Runs entirely on CPU with no GPU cost.
     """
-    result = analyze_technicality(
-        text=req.text,
-        audience_level=req.audience_level,
-        domain=req.domain,
-    )
+    with timed_inference("metrics"):
+        result = analyze_technicality(
+            text=req.text,
+            audience_level=req.audience_level,
+            domain=req.domain,
+        )
     return MetricsResponse(**result)
 
 
@@ -215,11 +235,13 @@ def analyze_sentences(req: SentenceAnalysisRequest):
         )
 
     # One batched pass, not one call per sentence — see predict_many().
-    preds = model_service.predict_many(
-        sentences,
-        audience_level=req.audience_level,
-        domain=req.domain,
-    )
+    INFERENCE_BATCH_SIZE.observe(len(sentences))
+    with timed_inference("distilbert_batch"):
+        preds = model_service.predict_many(
+            sentences,
+            audience_level=req.audience_level,
+            domain=req.domain,
+        )
 
     scored = [
         ScoredSentence(

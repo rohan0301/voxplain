@@ -69,6 +69,8 @@ voxplain/
 
 For development setup instructions, API key configuration, and running the application locally, see [QUICKSTART.md](./QUICKSTART.md).
 
+For deploys, automated rollback, monitoring and load testing, see [docs/OPS.md](./docs/OPS.md).
+
 ## Future Roadmap
 
 - 📊 **Progress Tracking** - Save reports and track improvements over time
